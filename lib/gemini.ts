@@ -1,4 +1,11 @@
-import { composePrompt, MODEL_ID, type Duration, type LookId, type Ratio, type Resolution } from "./options";
+import {
+  composePrompt,
+  modelById,
+  type Duration,
+  type LookId,
+  type Ratio,
+  type Resolution,
+} from "./options";
 
 export class GeminiError extends Error {
   constructor(
@@ -9,7 +16,8 @@ export class GeminiError extends Error {
   }
 }
 
-export type GenerateInput = {
+export type GenerateVideoInput = {
+  modelId: string;
   prompt: string;
   aspectRatio: Ratio;
   resolution: Resolution;
@@ -18,6 +26,16 @@ export type GenerateInput = {
   avoid: string;
   image: { data: string; mimeType: string } | null;
   previousInteractionId: string | null;
+};
+
+export type GenerateImageInput = {
+  modelId: string;
+  prompt: string;
+  aspectRatio: Ratio;
+  imageSize: Resolution;
+  look: LookId;
+  avoid: string;
+  image: { data: string; mimeType: string } | null;
 };
 
 type VideoPart = { data?: string; uri?: string };
@@ -30,11 +48,11 @@ function requireKey(apiKey: string) {
   return key;
 }
 
-function blobFromBase64(data: string) {
+function blobFromBase64(data: string, mimeType: string) {
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return new Blob([bytes], { type: "video/mp4" });
+  return new Blob([bytes], { type: mimeType });
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -101,13 +119,49 @@ function stateOf(payload: unknown) {
   return typeof named?.name === "string" ? named.name.toUpperCase() : "";
 }
 
+function imageFromGenerateContent(payload: unknown) {
+  const root = asRecord(payload);
+  const candidates = Array.isArray(root?.candidates) ? root.candidates : [];
+  for (const candidate of candidates) {
+    const content = asRecord(candidate)?.content;
+    const parts = Array.isArray(asRecord(content)?.parts) ? (asRecord(content)?.parts as unknown[]) : [];
+    for (const part of parts) {
+      const record = asRecord(part);
+      const inline = asRecord(record?.inlineData) ?? asRecord(record?.inline_data);
+      const data = typeof inline?.data === "string" ? inline.data : "";
+      if (!data) continue;
+      const mime =
+        (typeof inline?.mimeType === "string" && inline.mimeType) ||
+        (typeof inline?.mime_type === "string" && inline.mime_type) ||
+        "image/png";
+      return { data, mimeType: mime };
+    }
+  }
+  return null;
+}
+
+function blockedReason(payload: unknown) {
+  const root = asRecord(payload);
+  const feedback = asRecord(root?.promptFeedback) ?? asRecord(root?.prompt_feedback);
+  const reason = feedback?.blockReason ?? feedback?.block_reason;
+  if (typeof reason === "string" && reason) return `Google blocked this prompt (${reason}).`;
+  const candidates = Array.isArray(root?.candidates) ? root.candidates : [];
+  for (const candidate of candidates) {
+    const finish = asRecord(candidate)?.finishReason ?? asRecord(candidate)?.finish_reason;
+    if (typeof finish === "string" && finish && finish !== "STOP") {
+      return `Google stopped without an image (${finish}).`;
+    }
+  }
+  return "";
+}
+
 async function googleError(response: Response) {
   const payload = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
   const message = payload?.error?.message || response.statusText || "Google rejected the render.";
   return message.replace(/\s+/g, " ").trim().slice(0, 700);
 }
 
-function buildBody(input: GenerateInput, includeDuration: boolean) {
+function buildBody(input: GenerateVideoInput, includeDuration: boolean) {
   let prompt = composePrompt(input.prompt, input.look, input.avoid);
   if (!includeDuration) {
     prompt += `\n\nThe shot lasts about ${input.duration.replace("s", "")} seconds.`;
@@ -128,7 +182,7 @@ function buildBody(input: GenerateInput, includeDuration: boolean) {
       : "text_to_video";
 
   const body: Record<string, unknown> = {
-    model: MODEL_ID,
+    model: input.modelId,
     input:
       input.image && !input.previousInteractionId
         ? [
@@ -229,7 +283,7 @@ async function downloadUri(key: string, uri: string) {
 async function videoBytes(key: string, payload: unknown) {
   const part = videoFrom(payload);
   if (part?.data && part.data.length > 100) {
-    const video = blobFromBase64(part.data);
+    const video = blobFromBase64(part.data, "video/mp4");
     if (video.size < 1000) throw new GeminiError("Google returned an empty video.");
     return video;
   }
@@ -242,7 +296,7 @@ async function videoBytes(key: string, payload: unknown) {
   throw new GeminiError(detail || "The model did not return a video. Try a more concrete shot.");
 }
 
-async function renderOnce(key: string, input: GenerateInput, includeDuration: boolean) {
+async function renderOnce(key: string, input: GenerateVideoInput, includeDuration: boolean) {
   let payload = await createInteraction(key, buildBody(input, includeDuration));
   const id = typeof unwrap(payload)?.id === "string" ? String(unwrap(payload)?.id) : "";
   const status = String(unwrap(payload)?.status || "").toLowerCase();
@@ -252,26 +306,76 @@ async function renderOnce(key: string, input: GenerateInput, includeDuration: bo
   const video = await videoBytes(key, payload);
   const interactionId = typeof unwrap(payload)?.id === "string" ? String(unwrap(payload)?.id) : id;
   if (!interactionId) throw new GeminiError("Google finished the video without an id, so it cannot be revised.");
-  return { interactionId, video };
+  return { interactionId, blob: video };
 }
 
-export async function generateVideo(apiKey: string, input: GenerateInput) {
+export async function generateVideo(apiKey: string, input: GenerateVideoInput) {
   const key = requireKey(apiKey);
   try {
     return await renderOnce(key, input, true);
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     const status = error instanceof GeminiError ? error.status : 0;
-    const durationRejected = status === 400 && /duration/i.test(message) && /invalid|unknown|allowed|must|enum/i.test(message);
+    const durationRejected =
+      status === 400 && /duration/i.test(message) && /invalid|unknown|allowed|must|enum/i.test(message);
     if (!durationRejected) throw error;
     return renderOnce(key, input, false);
   }
 }
 
-export async function checkModel(apiKey: string) {
+export async function generateImage(apiKey: string, input: GenerateImageInput) {
   const key = requireKey(apiKey);
+  const prompt = composePrompt(input.prompt, input.look, input.avoid);
+  const parts: Record<string, unknown>[] = [];
+  if (input.image) {
+    parts.push({
+      inline_data: {
+        mime_type: input.image.mimeType,
+        data: input.image.data,
+      },
+    });
+  }
+  parts.push({ text: prompt });
+
   const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_ID}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(input.modelId)}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+        generationConfig: {
+          responseModalities: ["TEXT", "IMAGE"],
+          imageConfig: {
+            aspectRatio: input.aspectRatio,
+            imageSize: input.imageSize,
+          },
+        },
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(180_000),
+    },
+  );
+
+  if (!response.ok) throw new GeminiError(await googleError(response), response.status);
+  const payload = await response.json();
+  const image = imageFromGenerateContent(payload);
+  if (!image) {
+    throw new GeminiError(blockedReason(payload) || "The model did not return an image. Try a clearer still.");
+  }
+  const blob = blobFromBase64(image.data, image.mimeType);
+  if (blob.size < 200) throw new GeminiError("Google returned an empty image.");
+  return { blob, mimeType: image.mimeType };
+}
+
+export async function checkModel(apiKey: string, modelId: string) {
+  const key = requireKey(apiKey);
+  const model = modelById(modelId);
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model.id)}`,
     {
       headers: { "x-goog-api-key": key },
       cache: "no-store",
@@ -279,5 +383,5 @@ export async function checkModel(apiKey: string) {
   );
   if (!response.ok) throw new GeminiError(await googleError(response), response.status);
   const payload = (await response.json()) as { displayName?: string };
-  return payload.displayName || MODEL_ID;
+  return payload.displayName || model.label;
 }

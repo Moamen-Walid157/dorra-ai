@@ -67,6 +67,8 @@ export async function saveClip(input: NewClip) {
       createdAt: new Date().toISOString(),
       bytes: info.size,
       prompt: input.prompt,
+      kind: "video",
+      modelId: "gemini-omni-1.1-flash",
       aspectRatio: input.aspectRatio,
       resolution: input.resolution,
       duration: input.duration,

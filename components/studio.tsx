@@ -1,20 +1,28 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { listClips, readVideo, removeClip, saveClip } from "@/lib/clips";
-import { checkModel, generateVideo } from "@/lib/gemini";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { BrandLogo } from "@/components/brand";
+import { clearKey, readKey, saveKey } from "@/lib/access";
+import { listClips, readMedia, removeClip, saveClip } from "@/lib/clips";
+import { checkModel, generateImage, generateVideo } from "@/lib/gemini";
 import {
   DURATIONS,
+  IMAGE_RATIOS,
+  IMAGE_SAMPLES,
+  IMAGE_SIZES,
   KEY_LABEL,
   LOOKS,
-  MODEL_NAME,
-  RATIOS,
-  RESOLUTIONS,
-  SAMPLES,
+  MODELS,
+  VIDEO_RATIOS,
+  VIDEO_RESOLUTIONS,
+  VIDEO_SAMPLES,
+  frameStyle,
   lookById,
+  modelById,
   type Clip,
   type Duration,
   type LookId,
+  type ModelId,
   type Ratio,
   type Resolution,
 } from "@/lib/options";
@@ -46,6 +54,10 @@ function formatWhen(iso: string) {
   }).format(new Date(iso));
 }
 
+function downloadName(clip: Clip) {
+  return `dorra-${clip.id}.${clip.kind === "video" ? "mp4" : "png"}`;
+}
+
 async function stillFromFile(file: File) {
   if (!file.type.startsWith("image/")) {
     throw new Error("Use a JPG, PNG, or WebP still.");
@@ -74,15 +86,17 @@ function blobToDataUrl(blob: Blob) {
   });
 }
 
-export default function Studio({
-  apiKey,
-  onLock,
-  onReplaceKey,
-}: {
-  apiKey: string;
-  onLock: () => void;
-  onReplaceKey: () => void;
-}) {
+async function blobToInline(blob: Blob) {
+  const dataUrl = await blobToDataUrl(blob);
+  return {
+    data: dataUrl.split(",")[1] || "",
+    mimeType: blob.type || "image/png",
+  };
+}
+
+export default function Studio() {
+  const [apiKey, setApiKey] = useState("");
+  const [modelId, setModelId] = useState<ModelId>(MODELS[0].id);
   const [prompt, setPrompt] = useState("");
   const [revision, setRevision] = useState("");
   const [avoid, setAvoid] = useState("");
@@ -102,18 +116,43 @@ export default function Studio({
   const [time, setTime] = useState(0);
   const [muted, setMuted] = useState(true);
   const [armed, setArmed] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const urlsRef = useRef<Record<string, string>>({});
   const videoRef = useRef<HTMLVideoElement>(null);
   const busy = useRef(false);
+  const keyReady = apiKey.trim().length >= 10;
 
+  const selectedModel = modelById(modelId);
+  const isVideo = selectedModel.kind === "video";
+  const samples = isVideo ? VIDEO_SAMPLES : IMAGE_SAMPLES;
+  const ratioOptions = isVideo ? VIDEO_RATIOS : IMAGE_RATIOS;
+  const sizeOptions = isVideo ? VIDEO_RESOLUTIONS : IMAGE_SIZES;
   const active = clips.find((clip) => clip.id === activeId) ?? null;
   const frame = draftRatio(active, ratio);
   const selectedLook = lookById(look);
+  const canRevise =
+    Boolean(active) &&
+    ((active?.kind === "video" && Boolean(active.interactionId)) || active?.kind === "image");
+
+  useEffect(() => {
+    setApiKey(readKey());
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    checkModel(apiKey)
+    if (!keyReady) {
+      setStatus({
+        ok: false,
+        name: selectedModel.label,
+        reason: "Paste your Google AI key in the top bar to render.",
+      });
+      return;
+    }
+    setStatus(null);
+    checkModel(apiKey, modelId)
       .then((name) => {
         if (!cancelled) setStatus({ ok: true, name });
       })
@@ -121,18 +160,25 @@ export default function Studio({
         if (!cancelled) {
           setStatus({
             ok: false,
-            name: MODEL_NAME,
+            name: selectedModel.label,
             reason: caught instanceof Error ? caught.message : "Could not reach Google.",
           });
         }
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey, keyReady, modelId, selectedModel.label]);
+
+  useEffect(() => {
+    let cancelled = false;
     listClips()
       .then(async (stored) => {
         const nextUrls: Record<string, string> = {};
         for (const clip of stored) {
-          const video = await readVideo(clip.id);
-          if (!video) continue;
-          nextUrls[clip.id] = URL.createObjectURL(video);
+          const media = await readMedia(clip.id);
+          if (!media) continue;
+          nextUrls[clip.id] = URL.createObjectURL(media);
         }
         if (cancelled) {
           Object.values(nextUrls).forEach((url) => URL.revokeObjectURL(url));
@@ -146,7 +192,14 @@ export default function Studio({
     return () => {
       cancelled = true;
     };
-  }, [apiKey]);
+  }, []);
+
+  function commitKey(value: string) {
+    const next = value.trim();
+    setApiKey(next);
+    saveKey(next);
+    setError("");
+  }
 
   useEffect(() => {
     return () => {
@@ -167,9 +220,50 @@ export default function Studio({
     setMuted(true);
     setTime(0);
     const node = videoRef.current;
-    if (!node || !active) return;
+    if (!node || !active || active.kind !== "video") return;
     node.play().catch(() => undefined);
   }, [active]);
+
+  useEffect(() => {
+    if (!modelOpen) return;
+    const onPointer = (event: MouseEvent) => {
+      if (!modelMenuRef.current?.contains(event.target as Node)) setModelOpen(false);
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setModelOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [modelOpen]);
+
+  function chooseModel(nextId: ModelId) {
+    const next = modelById(nextId);
+    const previous = modelById(modelId);
+    setModelId(next.id as ModelId);
+    setModelOpen(false);
+    setError("");
+    if (next.kind === "video") {
+      if (previous.kind !== "video") {
+        setRatio("16:9");
+        setResolution("720p");
+      } else {
+        setRatio((current) => ((VIDEO_RATIOS as readonly string[]).includes(current) ? current : "16:9"));
+        setResolution((current) =>
+          (VIDEO_RESOLUTIONS as readonly string[]).includes(current) ? current : "720p",
+        );
+      }
+    } else if (previous.kind !== "image") {
+      setRatio("1:1");
+      setResolution("1K");
+    } else {
+      setRatio((current) => ((IMAGE_RATIOS as readonly string[]).includes(current) ? current : "1:1"));
+      setResolution((current) => ((IMAGE_SIZES as readonly string[]).includes(current) ? current : "1K"));
+    }
+  }
 
   async function takeFile(file: File | undefined) {
     if (!file) return;
@@ -183,15 +277,28 @@ export default function Studio({
 
   async function render(kind: "new" | "edit") {
     if (busy.current) return;
+    if (!keyReady) {
+      setError("Paste your Google AI key in the top bar first.");
+      return;
+    }
     const text = kind === "edit" ? revision.trim() : prompt.trim();
     if (text.length < 8) {
       setError(kind === "edit" ? "Say what should change." : "Describe the shot in a little more detail.");
       return;
     }
-    if (kind === "edit" && !active?.interactionId) {
+
+    const workingKind = kind === "edit" && active ? active.kind : selectedModel.kind;
+    const workingModelId = kind === "edit" && active ? active.modelId : selectedModel.id;
+
+    if (kind === "edit" && workingKind === "video" && !active?.interactionId) {
       setError("This cut cannot be revised. Render a new shot instead.");
       return;
     }
+    if (kind === "edit" && workingKind === "image" && !active) {
+      setError("Open a still before revising it.");
+      return;
+    }
+
     busy.current = true;
     setRendering(kind);
     setElapsed(0);
@@ -199,33 +306,68 @@ export default function Studio({
     try {
       const aspectRatio = kind === "edit" && active ? active.aspectRatio : ratio;
       const resolutionChoice = kind === "edit" && active ? active.resolution : resolution;
-      const durationChoice = kind === "edit" && active ? active.duration : duration;
+      const durationChoice =
+        kind === "edit" && active?.duration
+          ? active.duration
+          : workingKind === "video"
+            ? duration
+            : null;
       const lookChoice = kind === "edit" && active ? active.look : look;
-      const result = await generateVideo(apiKey, {
-        prompt: text,
-        aspectRatio,
-        resolution: resolutionChoice,
-        duration: durationChoice,
-        look: lookChoice,
-        avoid: kind === "edit" ? "" : avoid,
-        image: kind === "new" && image ? { data: image.data, mimeType: "image/jpeg" } : null,
-        previousInteractionId: kind === "edit" ? active?.interactionId ?? null : null,
-      });
+
+      let blob: Blob;
+      let interactionId = "";
+
+      if (workingKind === "video") {
+        if (!durationChoice) throw new Error("Pick a length for the video.");
+        const result = await generateVideo(apiKey, {
+          modelId: workingModelId,
+          prompt: text,
+          aspectRatio,
+          resolution: resolutionChoice,
+          duration: durationChoice,
+          look: lookChoice,
+          avoid: kind === "edit" ? "" : avoid,
+          image: kind === "new" && image ? { data: image.data, mimeType: "image/jpeg" } : null,
+          previousInteractionId: kind === "edit" ? active?.interactionId ?? null : null,
+        });
+        blob = result.blob;
+        interactionId = result.interactionId;
+      } else {
+        let source = kind === "new" && image ? { data: image.data, mimeType: "image/jpeg" } : null;
+        if (kind === "edit" && active) {
+          const media = await readMedia(active.id);
+          if (!media) throw new Error("Could not load the still to revise.");
+          source = await blobToInline(media);
+        }
+        const result = await generateImage(apiKey, {
+          modelId: workingModelId,
+          prompt: text,
+          aspectRatio,
+          imageSize: resolutionChoice,
+          look: lookChoice,
+          avoid: kind === "edit" ? "" : avoid,
+          image: source,
+        });
+        blob = result.blob;
+      }
+
       const clip: Clip = {
         id: crypto.randomUUID(),
         createdAt: new Date().toISOString(),
-        bytes: result.video.size,
+        bytes: blob.size,
         prompt: text,
+        kind: workingKind,
+        modelId: workingModelId,
         aspectRatio,
         resolution: resolutionChoice,
         duration: durationChoice,
         look: lookChoice,
-        interactionId: result.interactionId,
-        hasImage: kind === "new" && Boolean(image),
+        interactionId,
+        hasImage: Boolean(kind === "new" && image) || (kind === "edit" && workingKind === "image"),
         parentId: kind === "edit" ? active?.id ?? null : null,
       };
-      const dropped = await saveClip(clip, result.video);
-      const url = URL.createObjectURL(result.video);
+      const dropped = await saveClip(clip, blob);
+      const url = URL.createObjectURL(blob);
       for (const id of dropped) {
         const old = urlsRef.current[id];
         if (old) URL.revokeObjectURL(old);
@@ -271,274 +413,418 @@ export default function Studio({
     }
   }
 
+  const frameCss = frameStyle(frame) as CSSProperties;
+  const activeModelLabel = active ? modelById(active.modelId).label : selectedModel.label;
+  const showingResult = Boolean(active && urls[active.id]);
+
   return (
-    <main className="shell">
+    <main className={`shell ${showingResult ? "has-result" : "is-idle"}`}>
       <header className="topbar">
-        <div className="brand">
-          <div className="mark" aria-hidden>
-            <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
-              <circle cx="11" cy="11" r="6.5" stroke="#e0a36a" strokeWidth="1.4" />
-              <circle cx="11" cy="11" r="1.7" fill="#f4efe6" />
-              <path d="M11 1.5v2.4M11 18.1v2.4M1.5 11h2.4M18.1 11h2.4" stroke="#e0a36a" strokeWidth="1.3" strokeLinecap="round" />
-            </svg>
-          </div>
-          <div>
-            <h1>Dorra</h1>
-            <p>Private screening room</p>
-          </div>
-        </div>
+        <a className="brand compact" href="/" aria-label="Dorra home">
+          <BrandLogo className="brand-logo-nav" />
+        </a>
         <div className="status-wrap">
-          <div className={`status ${status ? (status.ok ? "ok" : "bad") : ""}`} title={status?.reason || MODEL_NAME}>
+          <label className="key-field" htmlFor="studio-key">
+            <span>Key</span>
+            <input
+              id="studio-key"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="Paste Google AI key"
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+              onBlur={(event) => commitKey(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  commitKey(event.currentTarget.value);
+                  event.currentTarget.blur();
+                }
+              }}
+            />
+          </label>
+          <div className={`status ${status ? (status.ok ? "ok" : "bad") : ""}`} title={status?.reason || selectedModel.label}>
             <strong>
               <i className="dot" />
-              {status?.ok ? `${KEY_LABEL} · connected` : status ? "Key needs attention" : "Checking the key"}
+              {status?.ok ? `${KEY_LABEL} · live` : status ? "Key needs attention" : "Checking key"}
             </strong>
-            <span>{MODEL_NAME}</span>
           </div>
-          {status && !status.ok && (
-            <button type="button" className="ghost" onClick={onReplaceKey}>
-              Replace key
+          {apiKey && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                clearKey();
+                setApiKey("");
+                setStatus({
+                  ok: false,
+                  name: selectedModel.label,
+                  reason: "Paste your Google AI key in the top bar to render.",
+                });
+              }}
+            >
+              Clear key
             </button>
           )}
-          <button type="button" className="ghost" onClick={onLock}>
-            Lock
-          </button>
         </div>
       </header>
 
-      <section className="workspace">
-        <div className="stage">
-          <div className="fit">
-          <div className={`frame ${frame === "9:16" ? "portrait" : ""}`}>
-            {active ? (
-              <video
-                ref={videoRef}
-                key={active.id}
-                src={urls[active.id]}
-                controls
-                playsInline
-                muted={muted}
-                onTimeUpdate={(event) => setTime(event.currentTarget.currentTime)}
-              />
-            ) : (
-              <div className="empty">
-                <p className="ghostline">{prompt.trim() || "Describe the shot, and the frame will answer."}</p>
-              </div>
-            )}
-            <div className="marks" aria-hidden>
-              <span />
-              <span />
-              <span />
-              <span />
-            </div>
-            <div className="tc">{formatTc(rendering ? elapsed : time)}</div>
-            {rendering && (
-              <>
-                <div className="rec">
-                  <i /> REC {formatTc(elapsed).slice(3, 8)}
-                </div>
-                <div className="scan" />
-                <div className="indeterminate" aria-hidden>
-                  <i />
-                </div>
-              </>
-            )}
+      <section className="orbit">
+        {!showingResult && (
+          <div className="welcome">
+            <BrandLogo className="brand-logo-hero" />
+            <p className="welcome-copy">Where should we start?</p>
           </div>
-          </div>
+        )}
 
-          <div className="under">
-            <div>
-              <p>{active?.prompt || "The next shot uses the direction on the right."}</p>
-              <div className="meta">
-                <span>{active ? `${active.aspectRatio} · ${active.resolution} · ${active.duration}` : `Next · ${ratio} · ${resolution} · ${duration}`}</span>
-                <span>{active ? lookById(active.look).label : selectedLook.label}</span>
-                {active && <span>{formatBytes(active.bytes)}</span>}
-                <span>Sound included</span>
+        {showingResult && active && (
+          <div className="result">
+            <div className="fit">
+              <div className="frame" style={frameCss}>
+                {active.kind === "image" ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img key={active.id} src={urls[active.id]} alt="" className="still" />
+                ) : (
+                  <video
+                    ref={videoRef}
+                    key={active.id}
+                    src={urls[active.id]}
+                    controls
+                    playsInline
+                    muted={muted}
+                    onTimeUpdate={(event) => setTime(event.currentTarget.currentTime)}
+                  />
+                )}
+                <div className="marks" aria-hidden>
+                  <span />
+                  <span />
+                  <span />
+                  <span />
+                </div>
+                {active.kind === "video" && <div className="tc">{formatTc(rendering ? elapsed : time)}</div>}
+                {rendering && (
+                  <>
+                    <div className="rec">
+                      <i /> {(rendering === "edit" ? active.kind === "image" : !isVideo) ? "GEN" : "REC"}{" "}
+                      {formatTc(elapsed).slice(3, 8)}
+                    </div>
+                    <div className="scan" />
+                    <div className="indeterminate" aria-hidden>
+                      <i />
+                    </div>
+                  </>
+                )}
               </div>
             </div>
-            {active && (
+            <div className="under">
+              <div>
+                <p>{active.prompt}</p>
+                <div className="meta">
+                  <span>
+                    {active.aspectRatio} · {active.resolution}
+                    {active.duration ? ` · ${active.duration}` : ""}
+                  </span>
+                  <span>{lookById(active.look).label}</span>
+                  <span>{activeModelLabel}</span>
+                  <span>{formatBytes(active.bytes)}</span>
+                </div>
+              </div>
               <div className="row">
-                <button type="button" className="ghost" onClick={() => setMuted((value) => !value)}>
-                  {muted ? "Sound on" : "Mute"}
-                </button>
+                {active.kind === "video" && (
+                  <button type="button" className="ghost" onClick={() => setMuted((value) => !value)}>
+                    {muted ? "Sound on" : "Mute"}
+                  </button>
+                )}
                 {urls[active.id] && (
-                  <a className="ghost" href={urls[active.id]} download={`dorra-${active.id}.mp4`}>
+                  <a className="ghost" href={urls[active.id]} download={downloadName(active)}>
                     Download
                   </a>
                 )}
                 <button type="button" className="ghost" onClick={() => setActiveId(null)}>
-                  Clear screen
+                  Clear
                 </button>
               </div>
-            )}
+            </div>
           </div>
-        </div>
+        )}
 
         <form
-          className="console"
+          className="agent"
           onSubmit={(event) => {
             event.preventDefault();
             void render("new");
           }}
         >
-          <div className="console-scroll">
-          <h2>Direction</h2>
-          <p className="fine">
-            {MODEL_NAME} is the fast video model on this key. Veo Fast left the Gemini API on 22 October 2026. Each render is billed to your key.
-          </p>
           {status && !status.ok && status.reason && <p className="alert">{status.reason}</p>}
-          {error && <p className="alert" role="alert">{error}</p>}
-
-          <div>
-            <label htmlFor="prompt">Shot</label>
-            <textarea
-              id="prompt"
-              value={prompt}
-              maxLength={4000}
-              placeholder="A single lantern drifts down a quiet canal at dusk. The camera glides beside it. Water, distant bells, no dialogue."
-              onChange={(event) => setPrompt(event.target.value)}
-              onKeyDown={(event) => onPromptKey(event, "new")}
-            />
-            <div className="count">{prompt.length} / 4000</div>
-          </div>
-
-          <div className="samples" aria-label="Sample shots">
-            {SAMPLES.map((sample) => (
-              <button key={sample.title} type="button" onClick={() => setPrompt(sample.text)}>
-                {sample.title}
-              </button>
-            ))}
-          </div>
-
-          <div
-            className={`drop ${over ? "over" : ""}`}
-            onDragOver={(event) => {
-              event.preventDefault();
-              setOver(true);
-            }}
-            onDragLeave={() => setOver(false)}
-            onDrop={(event) => {
-              event.preventDefault();
-              setOver(false);
-              void takeFile(event.dataTransfer.files[0]);
-            }}
-          >
-            {image ? <img className="thumb" alt="" src={image.preview} /> : <div className="ph">+</div>}
-            <div>
-              <button type="button" className="texty" onClick={() => fileRef.current?.click()}>
-                {image ? "Replace starting still" : "Add a starting still"}
-              </button>
-              <p className="note">Optional. The still guides the first frame. Describe the motion in the shot.</p>
-            </div>
-            {image && (
-              <button type="button" className="ghost" onClick={() => setImage(null)}>
-                Remove
-              </button>
-            )}
-            <input
-              ref={fileRef}
-              hidden
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              onChange={(event) => {
-                void takeFile(event.target.files?.[0]);
-                event.target.value = "";
-              }}
-            />
-          </div>
-
-          <div>
-            <div className="label">Look</div>
-            <div className="looks">
-              {LOOKS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={look === item.id}
-                  onClick={() => setLook(item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-            <p className="note">{selectedLook.note}</p>
-          </div>
-
-          <div>
-            <div className="label">Frame</div>
-            <div className="segment">
-              {RATIOS.map((item) => (
-                <button key={item} type="button" aria-pressed={ratio === item} onClick={() => setRatio(item)}>
-                  {item === "16:9" ? "Landscape 16:9" : "Portrait 9:16"}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="label">Length</div>
-            <div className="segment">
-              {DURATIONS.map((item) => (
-                <button key={item} type="button" aria-pressed={duration === item} onClick={() => setDuration(item)}>
-                  {item}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="label">Resolution</div>
-            <div className="segment">
-              {RESOLUTIONS.map((item) => (
-                <button key={item} type="button" aria-pressed={resolution === item} onClick={() => setResolution(item)}>
-                  {item === "4k" ? "4K" : item}
-                </button>
-              ))}
-            </div>
-            <p className="note">720p is the native default. 1080p and 4K are upscaled and take longer.</p>
-          </div>
-
-          <details>
-            <summary>Leave something out</summary>
-            <textarea
-              value={avoid}
-              maxLength={300}
-              placeholder="captions, logos, extra people"
-              onChange={(event) => setAvoid(event.target.value)}
-            />
-          </details>
-
-          {active && (
-            <div className="revise">
-              <label htmlFor="revision">Revise this cut</label>
-              <textarea
-                id="revision"
-                value={revision}
-                maxLength={2000}
-                placeholder="Make the light warmer. Keep everything else the same."
-                onChange={(event) => setRevision(event.target.value)}
-                onKeyDown={(event) => onPromptKey(event, "edit")}
-              />
-              <button
-                className="ghost"
-                type="button"
-                disabled={Boolean(rendering) || revision.trim().length < 8}
-                onClick={() => void render("edit")}
-              >
-                {rendering === "edit" ? `Revising · ${elapsed}s` : "Apply revision"}
-              </button>
-            </div>
+          {error && (
+            <p className="alert" role="alert">
+              {error}
+            </p>
           )}
+
+          <div className="agent-part prompt-part">
+            <div className={`prompt-bar ${over ? "over" : ""} ${image ? "has-attach" : ""}`}>
+              <div className="bar-zone attach-zone">
+                <button
+                  type="button"
+                  className="bar-plus"
+                  aria-label={isVideo ? "Add a starting still" : "Add a reference image"}
+                  onClick={() => fileRef.current?.click()}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setOver(true);
+                  }}
+                  onDragLeave={() => setOver(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setOver(false);
+                    void takeFile(event.dataTransfer.files[0]);
+                  }}
+                >
+                  <span aria-hidden>+</span>
+                  {image && <i className="attach-dot" />}
+                </button>
+              </div>
+
+              <div className="bar-zone prompt-zone">
+                <textarea
+                  id="prompt"
+                  className="bar-input"
+                  value={prompt}
+                  maxLength={4000}
+                  rows={2}
+                  placeholder={isVideo ? "Ask Dorra for a shot" : "Ask Dorra for a still"}
+                  onChange={(event) => setPrompt(event.target.value)}
+                  onKeyDown={(event) => onPromptKey(event, "new")}
+                  onFocus={() => setSettingsOpen(true)}
+                />
+              </div>
+
+              <div className="bar-zone model-zone" ref={modelMenuRef}>
+                <button
+                  type="button"
+                  className={`bar-model ${modelOpen ? "open" : ""}`}
+                  aria-haspopup="listbox"
+                  aria-expanded={modelOpen}
+                  aria-label="Model"
+                  onClick={() => setModelOpen((value) => !value)}
+                >
+                  <i className="model-dot" aria-hidden />
+                  <span className="bar-model-label">{selectedModel.label}</span>
+                  <span className="bar-model-kind">{selectedModel.kind}</span>
+                  <svg className="chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+                    <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  </svg>
+                </button>
+                {modelOpen && (
+                  <div className="model-menu" role="listbox" aria-label="Choose a model">
+                    <div className="model-group">
+                      <p className="model-group-label">Video</p>
+                      {MODELS.filter((model) => model.kind === "video").map((model) => (
+                        <button
+                          key={model.id}
+                          type="button"
+                          role="option"
+                          aria-selected={model.id === modelId}
+                          className={`model-option ${model.id === modelId ? "selected" : ""}`}
+                          onClick={() => chooseModel(model.id as ModelId)}
+                        >
+                          <span>{model.label}</span>
+                          <small>{model.note}</small>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="model-group">
+                      <p className="model-group-label">Image</p>
+                      {MODELS.filter((model) => model.kind === "image").map((model) => (
+                        <button
+                          key={model.id}
+                          type="button"
+                          role="option"
+                          aria-selected={model.id === modelId}
+                          className={`model-option ${model.id === modelId ? "selected" : ""}`}
+                          onClick={() => chooseModel(model.id as ModelId)}
+                        >
+                          <span>{model.label}</span>
+                          <small>{model.note}</small>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="bar-zone send-zone">
+                <button
+                  className="bar-send"
+                  type="submit"
+                  disabled={Boolean(rendering) || !keyReady || prompt.trim().length < 8}
+                  aria-label={isVideo ? "Render shot" : "Generate still"}
+                >
+                  {rendering === "new" ? (
+                    <span className="bar-send-label">{elapsed}s</span>
+                  ) : (
+                    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden>
+                      <path d="M3 9h12M10 4l5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  )}
+                </button>
+              </div>
+
+              <input
+                ref={fileRef}
+                hidden
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(event) => {
+                  void takeFile(event.target.files?.[0]);
+                  event.target.value = "";
+                }}
+              />
+            </div>
+
+            {image && (
+              <div className="attach-chip">
+                <img className="thumb" alt="" src={image.preview} />
+                <span>{isVideo ? "Starting still" : "Reference image"}</span>
+                <button type="button" className="ghost" onClick={() => setImage(null)}>
+                  Remove
+                </button>
+              </div>
+            )}
           </div>
 
-          <div className="actions">
-            <button className="primary" type="submit" disabled={Boolean(rendering) || prompt.trim().length < 8}>
-              {rendering === "new" ? `Rendering · ${elapsed}s` : "Render shot"}
-            </button>
-            <div className="action-line">
-              <span className="hint">Ctrl + Enter</span>
-              <span className="hint">{rendering ? "Keep this tab open." : "Usually about a minute."}</span>
+          <div className="agent-part suggestions-part">
+            <div className="part-label">Suggestions</div>
+            <div className="samples" aria-label={isVideo ? "Sample shots" : "Sample stills"}>
+              {samples.map((sample) => (
+                <button key={sample.title} type="button" onClick={() => setPrompt(sample.text)}>
+                  {sample.title}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="settings-toggle"
+                aria-expanded={settingsOpen}
+                onClick={() => setSettingsOpen((value) => !value)}
+              >
+                {settingsOpen ? "Hide settings" : "Settings"}
+              </button>
             </div>
+          </div>
+
+          <div className={`agent-part settings-tray ${settingsOpen ? "open" : ""}`}>
+            <div className="settings-head">
+              <div>
+                <div className="part-label">Settings</div>
+                <p className="fine">{selectedModel.note}</p>
+              </div>
+              <span className="settings-badge">{selectedModel.kind}</span>
+            </div>
+
+            <div className="setting-card">
+              <div className="label">Look</div>
+              <div className="looks">
+                {LOOKS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={look === item.id}
+                    onClick={() => setLook(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <p className="note">{selectedLook.note}</p>
+            </div>
+
+            <div className="settings-grid">
+              <div className="setting-card">
+                <div className="label">Frame</div>
+                <div className="segment wrap">
+                  {ratioOptions.map((item) => (
+                    <button key={item} type="button" aria-pressed={ratio === item} onClick={() => setRatio(item)}>
+                      {item}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {isVideo && (
+                <div className="setting-card">
+                  <div className="label">Length</div>
+                  <div className="segment">
+                    {DURATIONS.map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        aria-pressed={duration === item}
+                        onClick={() => setDuration(item)}
+                      >
+                        {item}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="setting-card">
+                <div className="label">{isVideo ? "Resolution" : "Size"}</div>
+                <div className="segment">
+                  {sizeOptions.map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      aria-pressed={resolution === item}
+                      onClick={() => setResolution(item)}
+                    >
+                      {item === "4k" ? "4K" : item}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="setting-card">
+              <label className="label" htmlFor="avoid">
+                Leave something out
+              </label>
+              <textarea
+                id="avoid"
+                value={avoid}
+                maxLength={300}
+                placeholder="captions, logos, extra people"
+                onChange={(event) => setAvoid(event.target.value)}
+              />
+            </div>
+
+            {canRevise && active && (
+              <div className="setting-card revise">
+                <label htmlFor="revision">{active.kind === "image" ? "Revise this still" : "Revise this cut"}</label>
+                <textarea
+                  id="revision"
+                  value={revision}
+                  maxLength={2000}
+                  placeholder={
+                    active.kind === "image"
+                      ? "Make the light warmer. Keep the composition."
+                      : "Make the light warmer. Keep everything else the same."
+                  }
+                  onChange={(event) => setRevision(event.target.value)}
+                  onKeyDown={(event) => onPromptKey(event, "edit")}
+                />
+                <button
+                  className="ghost"
+                  type="button"
+                  disabled={Boolean(rendering) || revision.trim().length < 8}
+                  onClick={() => void render("edit")}
+                >
+                  {rendering === "edit" ? `Revising · ${elapsed}s` : "Apply revision"}
+                </button>
+              </div>
+            )}
           </div>
         </form>
       </section>
@@ -546,21 +832,35 @@ export default function Studio({
       <footer className="reelbar">
         <div className="reel-head">
           <h2>Screened</h2>
-          <span className="hint">{clips.length === 0 ? "Nothing on the reel yet" : `${clips.length} shot${clips.length === 1 ? "" : "s"}`}</span>
+          <span className="hint">
+            {clips.length === 0 ? "Nothing on the reel yet" : `${clips.length} piece${clips.length === 1 ? "" : "s"}`}
+          </span>
         </div>
         {clips.length === 0 ? (
-          <div className="empty-reel">Rendered shots collect here, newest first.</div>
+          <div className="empty-reel">Shots and stills collect here, newest first.</div>
         ) : (
           <div className="reel">
-            {clips.map((clip) => (
-              <div key={clip.id} className={`tile ${clip.id === activeId ? "active" : ""}`}>
+            {clips.map((clip, index) => (
+              <div
+                key={clip.id}
+                className={`tile ${clip.id === activeId ? "active" : ""}`}
+                style={{ animationDelay: `${Math.min(index, 8) * 40}ms` }}
+              >
                 <button type="button" className="tile-main" onClick={() => setActiveId(clip.id)}>
                   <span>
                     {clip.parentId ? "Revision · " : ""}
-                    {formatWhen(clip.createdAt)} · {clip.aspectRatio} · {clip.duration}
+                    {clip.kind === "image" ? "Still · " : ""}
+                    {formatWhen(clip.createdAt)} · {clip.aspectRatio}
+                    {clip.duration ? ` · ${clip.duration}` : ` · ${clip.resolution}`}
                   </span>
                 </button>
-                {urls[clip.id] && <video src={`${urls[clip.id]}#t=0.4`} muted preload="metadata" />}
+                {urls[clip.id] &&
+                  (clip.kind === "image" ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={urls[clip.id]} alt="" />
+                  ) : (
+                    <video src={`${urls[clip.id]}#t=0.4`} muted preload="metadata" />
+                  ))}
                 <button type="button" className="tile-x" onClick={() => void remove(clip.id)}>
                   {armed === clip.id ? "Sure?" : "Delete"}
                 </button>

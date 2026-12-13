@@ -1,24 +1,22 @@
 import type { Metadata } from "next";
-import { Fraunces, Outfit } from "next/font/google";
+import { Figtree, Syne } from "next/font/google";
 import "./globals.css";
 
-const sans = Outfit({
+const sans = Figtree({
   subsets: ["latin"],
   variable: "--font-sans",
-  weight: ["300", "400", "500", "600"],
+  weight: ["400", "500", "600", "700"],
 });
 
-const display = Fraunces({
+const display = Syne({
   subsets: ["latin"],
   variable: "--font-display",
-  weight: ["500", "600", "700"],
-  style: ["normal", "italic"],
+  weight: ["500", "600", "700", "800"],
 });
 
 export const metadata: Metadata = {
-  title: "Dorra — Video studio",
-  description:
-    "Direct short films with Gemini Omni Flash, the fast video model on your Google AI key.",
+  title: "Dorra — Studio",
+  description: "Direct short films and stills with Gemini video and image models on your Google AI key.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
