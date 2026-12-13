@@ -337,9 +337,9 @@ export default function Studio() {
       return;
     }
 
-    const refs =
+    const refs: Array<{ data: string; mimeType: string } | null> =
       kind === "new" && images.length > 0
-        ? images.map((item) => ({ data: item.data, mimeType: "image/jpeg" as const }))
+        ? images.map((item) => ({ data: item.data, mimeType: "image/jpeg" }))
         : [null];
 
     busy.current = true;
@@ -385,7 +385,8 @@ export default function Studio() {
             blob = result.blob;
             interactionId = result.interactionId;
           } else {
-            let imageSource = kind === "new" ? source : null;
+            let imageSource: { data: string; mimeType: string } | null =
+              kind === "new" ? source : null;
             if (kind === "edit" && active) {
               const media = await readMedia(active.id);
               if (!media) throw new Error("Could not load the still to revise.");
