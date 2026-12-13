@@ -28,6 +28,10 @@ import {
 } from "@/lib/options";
 
 type Status = { ok: boolean; name: string; reason?: string };
+type Still = { id: string; data: string; preview: string };
+type BatchProgress = { current: number; total: number };
+
+const MAX_REF_IMAGES = 8;
 
 const draftRatio = (clip: Clip | null, ratio: Ratio) => clip?.aspectRatio ?? ratio;
 
@@ -104,7 +108,7 @@ export default function Studio() {
   const [duration, setDuration] = useState<Duration>("6s");
   const [resolution, setResolution] = useState<Resolution>("720p");
   const [look, setLook] = useState<LookId>("natural");
-  const [image, setImage] = useState<{ data: string; preview: string } | null>(null);
+  const [images, setImages] = useState<Still[]>([]);
   const [over, setOver] = useState(false);
   const [clips, setClips] = useState<Clip[]>([]);
   const [urls, setUrls] = useState<Record<string, string>>({});
@@ -112,6 +116,7 @@ export default function Studio() {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
   const [rendering, setRendering] = useState<"new" | "edit" | null>(null);
+  const [batch, setBatch] = useState<BatchProgress | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [time, setTime] = useState(0);
   const [muted, setMuted] = useState(true);
@@ -265,14 +270,47 @@ export default function Studio() {
     }
   }
 
-  async function takeFile(file: File | undefined) {
-    if (!file) return;
+  async function takeFiles(list: FileList | File[] | null | undefined) {
+    const files = list ? Array.from(list).filter((file) => file.type.startsWith("image/")) : [];
+    if (!files.length) return;
     try {
       setError("");
-      setImage(await stillFromFile(file));
+      const room = MAX_REF_IMAGES - images.length;
+      if (room <= 0) {
+        setError(`You can attach up to ${MAX_REF_IMAGES} reference images.`);
+        return;
+      }
+      const picked = files.slice(0, room);
+      const next: Still[] = [];
+      for (const file of picked) {
+        const still = await stillFromFile(file);
+        next.push({ id: crypto.randomUUID(), ...still });
+      }
+      setImages((current) => [...current, ...next].slice(0, MAX_REF_IMAGES));
+      if (files.length > room) {
+        setError(`Added ${picked.length}. Max is ${MAX_REF_IMAGES} reference images.`);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not use that still.");
     }
+  }
+
+  function removeImage(id: string) {
+    setImages((current) => current.filter((item) => item.id !== id));
+  }
+
+  async function commitClip(clip: Clip, blob: Blob) {
+    const dropped = await saveClip(clip, blob);
+    const url = URL.createObjectURL(blob);
+    for (const id of dropped) {
+      const old = urlsRef.current[id];
+      if (old) URL.revokeObjectURL(old);
+      delete urlsRef.current[id];
+    }
+    urlsRef.current[clip.id] = url;
+    setUrls({ ...urlsRef.current });
+    setClips((current) => [clip, ...current.filter((item) => item.id !== clip.id && !dropped.includes(item.id))]);
+    setActiveId(clip.id);
   }
 
   async function render(kind: "new" | "edit") {
@@ -299,10 +337,19 @@ export default function Studio() {
       return;
     }
 
+    const refs =
+      kind === "new" && images.length > 0
+        ? images.map((item) => ({ data: item.data, mimeType: "image/jpeg" as const }))
+        : [null];
+
     busy.current = true;
     setRendering(kind);
+    setBatch(refs.length > 1 ? { current: 0, total: refs.length } : null);
     setElapsed(0);
     setError("");
+    const failures: string[] = [];
+    let completed = 0;
+
     try {
       const aspectRatio = kind === "edit" && active ? active.aspectRatio : ratio;
       const resolutionChoice = kind === "edit" && active ? active.resolution : resolution;
@@ -314,75 +361,87 @@ export default function Studio() {
             : null;
       const lookChoice = kind === "edit" && active ? active.look : look;
 
-      let blob: Blob;
-      let interactionId = "";
+      for (let index = 0; index < refs.length; index += 1) {
+        const source = refs[index];
+        if (refs.length > 1) setBatch({ current: index + 1, total: refs.length });
 
-      if (workingKind === "video") {
-        if (!durationChoice) throw new Error("Pick a length for the video.");
-        const result = await generateVideo(apiKey, {
-          modelId: workingModelId,
-          prompt: text,
-          aspectRatio,
-          resolution: resolutionChoice,
-          duration: durationChoice,
-          look: lookChoice,
-          avoid: kind === "edit" ? "" : avoid,
-          image: kind === "new" && image ? { data: image.data, mimeType: "image/jpeg" } : null,
-          previousInteractionId: kind === "edit" ? active?.interactionId ?? null : null,
-        });
-        blob = result.blob;
-        interactionId = result.interactionId;
-      } else {
-        let source = kind === "new" && image ? { data: image.data, mimeType: "image/jpeg" } : null;
-        if (kind === "edit" && active) {
-          const media = await readMedia(active.id);
-          if (!media) throw new Error("Could not load the still to revise.");
-          source = await blobToInline(media);
+        try {
+          let blob: Blob;
+          let interactionId = "";
+
+          if (workingKind === "video") {
+            if (!durationChoice) throw new Error("Pick a length for the video.");
+            const result = await generateVideo(apiKey, {
+              modelId: workingModelId,
+              prompt: text,
+              aspectRatio,
+              resolution: resolutionChoice,
+              duration: durationChoice,
+              look: lookChoice,
+              avoid: kind === "edit" ? "" : avoid,
+              image: kind === "new" ? source : null,
+              previousInteractionId: kind === "edit" ? active?.interactionId ?? null : null,
+            });
+            blob = result.blob;
+            interactionId = result.interactionId;
+          } else {
+            let imageSource = kind === "new" ? source : null;
+            if (kind === "edit" && active) {
+              const media = await readMedia(active.id);
+              if (!media) throw new Error("Could not load the still to revise.");
+              imageSource = await blobToInline(media);
+            }
+            const result = await generateImage(apiKey, {
+              modelId: workingModelId,
+              prompt: text,
+              aspectRatio,
+              imageSize: resolutionChoice,
+              look: lookChoice,
+              avoid: kind === "edit" ? "" : avoid,
+              image: imageSource,
+            });
+            blob = result.blob;
+          }
+
+          const clip: Clip = {
+            id: crypto.randomUUID(),
+            createdAt: new Date().toISOString(),
+            bytes: blob.size,
+            prompt: text,
+            kind: workingKind,
+            modelId: workingModelId,
+            aspectRatio,
+            resolution: resolutionChoice,
+            duration: durationChoice,
+            look: lookChoice,
+            interactionId,
+            hasImage: Boolean(kind === "new" && source) || (kind === "edit" && workingKind === "image"),
+            parentId: kind === "edit" ? active?.id ?? null : null,
+          };
+          await commitClip(clip, blob);
+          completed += 1;
+        } catch (caught) {
+          const message = caught instanceof Error ? caught.message : "The render failed.";
+          failures.push(refs.length > 1 ? `Image ${index + 1}: ${message}` : message);
+          if (refs.length === 1) throw caught;
         }
-        const result = await generateImage(apiKey, {
-          modelId: workingModelId,
-          prompt: text,
-          aspectRatio,
-          imageSize: resolutionChoice,
-          look: lookChoice,
-          avoid: kind === "edit" ? "" : avoid,
-          image: source,
-        });
-        blob = result.blob;
       }
 
-      const clip: Clip = {
-        id: crypto.randomUUID(),
-        createdAt: new Date().toISOString(),
-        bytes: blob.size,
-        prompt: text,
-        kind: workingKind,
-        modelId: workingModelId,
-        aspectRatio,
-        resolution: resolutionChoice,
-        duration: durationChoice,
-        look: lookChoice,
-        interactionId,
-        hasImage: Boolean(kind === "new" && image) || (kind === "edit" && workingKind === "image"),
-        parentId: kind === "edit" ? active?.id ?? null : null,
-      };
-      const dropped = await saveClip(clip, blob);
-      const url = URL.createObjectURL(blob);
-      for (const id of dropped) {
-        const old = urlsRef.current[id];
-        if (old) URL.revokeObjectURL(old);
-        delete urlsRef.current[id];
-      }
-      urlsRef.current[clip.id] = url;
-      setUrls({ ...urlsRef.current });
-      setClips((current) => [clip, ...current.filter((item) => item.id !== clip.id && !dropped.includes(item.id))]);
-      setActiveId(clip.id);
       if (kind === "edit") setRevision("");
+      if (kind === "new" && completed > 0 && images.length > 0) setImages([]);
+      if (failures.length) {
+        setError(
+          completed > 0
+            ? `Finished ${completed}/${refs.length}. ${failures.join(" · ")}`
+            : failures.join(" · "),
+        );
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "The render failed.");
     } finally {
       busy.current = false;
       setRendering(null);
+      setBatch(null);
     }
   }
 
@@ -564,12 +623,12 @@ export default function Studio() {
           )}
 
           <div className="agent-part prompt-part">
-            <div className={`prompt-bar ${over ? "over" : ""} ${image ? "has-attach" : ""}`}>
+            <div className={`prompt-bar ${over ? "over" : ""} ${images.length ? "has-attach" : ""}`}>
               <div className="bar-zone attach-zone">
                 <button
                   type="button"
                   className="bar-plus"
-                  aria-label={isVideo ? "Add a starting still" : "Add a reference image"}
+                  aria-label={isVideo ? "Add starting stills" : "Add reference images"}
                   onClick={() => fileRef.current?.click()}
                   onDragOver={(event) => {
                     event.preventDefault();
@@ -579,11 +638,11 @@ export default function Studio() {
                   onDrop={(event) => {
                     event.preventDefault();
                     setOver(false);
-                    void takeFile(event.dataTransfer.files[0]);
+                    void takeFiles(event.dataTransfer.files);
                   }}
                 >
                   <span aria-hidden>+</span>
-                  {image && <i className="attach-dot" />}
+                  {images.length > 0 && <i className="attach-dot" />}
                 </button>
               </div>
 
@@ -594,7 +653,15 @@ export default function Studio() {
                   value={prompt}
                   maxLength={4000}
                   rows={2}
-                  placeholder={isVideo ? "Ask Dorra for a shot" : "Ask Dorra for a still"}
+                  placeholder={
+                    images.length > 1
+                      ? isVideo
+                        ? `One prompt → ${images.length} videos`
+                        : `One prompt → ${images.length} stills`
+                      : isVideo
+                        ? "Ask Dorra for a shot"
+                        : "Ask Dorra for a still"
+                  }
                   onChange={(event) => setPrompt(event.target.value)}
                   onKeyDown={(event) => onPromptKey(event, "new")}
                   onFocus={() => setSettingsOpen(true)}
@@ -660,10 +727,20 @@ export default function Studio() {
                   className="bar-send"
                   type="submit"
                   disabled={Boolean(rendering) || !keyReady || prompt.trim().length < 8}
-                  aria-label={isVideo ? "Render shot" : "Generate still"}
+                  aria-label={
+                    images.length > 1
+                      ? isVideo
+                        ? `Render ${images.length} videos`
+                        : `Generate ${images.length} stills`
+                      : isVideo
+                        ? "Render shot"
+                        : "Generate still"
+                  }
                 >
                   {rendering === "new" ? (
-                    <span className="bar-send-label">{elapsed}s</span>
+                    <span className="bar-send-label">
+                      {batch ? `${batch.current}/${batch.total}` : `${elapsed}s`}
+                    </span>
                   ) : (
                     <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden>
                       <path d="M3 9h12M10 4l5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
@@ -676,21 +753,42 @@ export default function Studio() {
                 ref={fileRef}
                 hidden
                 type="file"
+                multiple
                 accept="image/jpeg,image/png,image/webp"
                 onChange={(event) => {
-                  void takeFile(event.target.files?.[0]);
+                  void takeFiles(event.target.files);
                   event.target.value = "";
                 }}
               />
             </div>
 
-            {image && (
-              <div className="attach-chip">
-                <img className="thumb" alt="" src={image.preview} />
-                <span>{isVideo ? "Starting still" : "Reference image"}</span>
-                <button type="button" className="ghost" onClick={() => setImage(null)}>
-                  Remove
-                </button>
+            {images.length > 0 && (
+              <div className="attach-strip" aria-label={isVideo ? "Starting stills" : "Reference images"}>
+                <div className="attach-meta">
+                  <span>
+                    {images.length} {isVideo ? "still" : "image"}
+                    {images.length === 1 ? "" : "s"}
+                    {images.length > 1
+                      ? isVideo
+                        ? " · same prompt → one video each"
+                        : " · same prompt → one still each"
+                      : ""}
+                  </span>
+                  <button type="button" className="ghost" onClick={() => setImages([])}>
+                    Clear all
+                  </button>
+                </div>
+                <div className="attach-thumbs">
+                  {images.map((item, index) => (
+                    <div className="attach-chip" key={item.id}>
+                      <img className="thumb" alt="" src={item.preview} />
+                      <span>{index + 1}</span>
+                      <button type="button" className="ghost" onClick={() => removeImage(item.id)}>
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>
