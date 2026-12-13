@@ -15,6 +15,12 @@ export const MODELS: StudioModel[] = [
     note: "Fast video with sound. Landscape or portrait only.",
   },
   {
+    id: "gemini-nano-banana-3",
+    label: "Nano Banana 3",
+    kind: "image",
+    note: "Latest stills model. Alpha, layers, up to 8K.",
+  },
+  {
     id: "gemini-nano-banana-2.1",
     label: "Nano Banana 2.1",
     kind: "image",
@@ -50,7 +56,7 @@ export const IMAGE_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", 
 export const RATIOS = VIDEO_RATIOS;
 
 export const VIDEO_RESOLUTIONS = ["360p", "720p", "1080p", "4k"] as const;
-export const IMAGE_SIZES = ["1K", "2K", "4K"] as const;
+export const IMAGE_SIZES = ["1K", "2K", "4K", "8K"] as const;
 export const RESOLUTIONS = VIDEO_RESOLUTIONS;
 
 export const DURATIONS = ["4s", "6s", "8s", "10s"] as const;

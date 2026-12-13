@@ -134,7 +134,11 @@ export default function Studio() {
   const isVideo = selectedModel.kind === "video";
   const samples = isVideo ? VIDEO_SAMPLES : IMAGE_SAMPLES;
   const ratioOptions = isVideo ? VIDEO_RATIOS : IMAGE_RATIOS;
-  const sizeOptions = isVideo ? VIDEO_RESOLUTIONS : IMAGE_SIZES;
+  const sizeOptions = isVideo
+    ? VIDEO_RESOLUTIONS
+    : modelId === "gemini-nano-banana-3"
+      ? IMAGE_SIZES
+      : IMAGE_SIZES.filter((size) => size !== "8K");
   const active = clips.find((clip) => clip.id === activeId) ?? null;
   const frame = draftRatio(active, ratio);
   const selectedLook = lookById(look);
@@ -266,7 +270,11 @@ export default function Studio() {
       setResolution("1K");
     } else {
       setRatio((current) => ((IMAGE_RATIOS as readonly string[]).includes(current) ? current : "1:1"));
-      setResolution((current) => ((IMAGE_SIZES as readonly string[]).includes(current) ? current : "1K"));
+      const allow8k = next.id === "gemini-nano-banana-3";
+      setResolution((current) => {
+        if (current === "8K" && !allow8k) return "4K";
+        return (IMAGE_SIZES as readonly string[]).includes(current) ? current : "1K";
+      });
     }
   }
 
